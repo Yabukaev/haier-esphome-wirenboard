@@ -1,0 +1,104 @@
+{
+  "name": "Кондиционер",
+  "room_id": "ROOM_ID_HERE",
+  "type": "devices.types.thermostat.ac",
+  "capabilities": [
+    {
+      "type": "devices.capabilities.on_off",
+      "mqtt": "haier_ac/power",
+      "parameters": { "instance": "on" },
+      "retrievable": true,
+      "reportable": true
+    },
+    {
+      "type": "devices.capabilities.range",
+      "mqtt": "haier_ac/target_temperature",
+      "parameters": {
+        "instance": "temperature",
+        "range": { "min": 16, "max": 30, "precision": 1 },
+        "unit": "unit.temperature.celsius"
+      },
+      "retrievable": true,
+      "reportable": true
+    },
+    {
+      "type": "devices.capabilities.mode",
+      "mqtt": "haier_ac/mode",
+      "parameters": {
+        "instance": "thermostat",
+        "modes": [
+          { "value": "auto", "mqtt_value_match": "heat_cool" },
+          { "value": "heat", "mqtt_value_match": "heat" },
+          { "value": "cool", "mqtt_value_match": "cool" },
+          { "value": "dry", "mqtt_value_match": "dry" },
+          { "value": "fan_only", "mqtt_value_match": "fan_only" }
+        ]
+      },
+      "retrievable": true,
+      "reportable": true
+    },
+    {
+      "type": "devices.capabilities.mode",
+      "mqtt": "haier_ac/fan_mode",
+      "parameters": {
+        "instance": "fan_speed",
+        "modes": [
+          { "value": "auto", "mqtt_value_match": "auto" },
+          { "value": "low", "mqtt_value_match": "low" },
+          { "value": "medium", "mqtt_value_match": "medium" },
+          { "value": "high", "mqtt_value_match": "high" }
+        ]
+      },
+      "retrievable": true,
+      "reportable": true
+    },
+    {
+      "type": "devices.capabilities.mode",
+      "mqtt": "haier_ac/program",
+      "parameters": {
+        "instance": "program",
+        "modes": [
+          { "value": "eco", "mqtt_value_match": "eco" },
+          { "value": "normal", "mqtt_value_match": "normal" },
+          { "value": "turbo", "mqtt_value_match": "turbo" }
+        ]
+      },
+      "retrievable": true,
+      "reportable": true
+    },
+    {
+      "type": "devices.capabilities.toggle",
+      "mqtt": "haier_ac_service/health_mode",
+      "parameters": { "instance": "ionization" },
+      "retrievable": true,
+      "reportable": true
+    },
+    {
+      "type": "devices.capabilities.mode",
+      "mqtt": "haier_ac/swing_mode",
+      "parameters": {
+        "instance": "swing",
+        "modes": [
+          { "value": "stationary", "mqtt_value_match": "off" },
+          { "value": "vertical", "mqtt_value_match": "vertical" },
+          { "value": "horizontal", "mqtt_value_match": "horizontal" },
+          { "value": "auto", "mqtt_value_match": "both" }
+        ]
+      },
+      "retrievable": true,
+      "reportable": true
+    }
+  ],
+  "properties": [
+    {
+      "type": "devices.properties.float",
+      "mqtt": "haier_ac/current_temperature",
+      "parameters": {
+        "instance": "temperature",
+        "unit": "unit.temperature.celsius"
+      },
+      "retrievable": true,
+      "reportable": true
+    }
+  ]
+}

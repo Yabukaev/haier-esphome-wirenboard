@@ -1,0 +1,6 @@
+# ESPHome build artifacts
+.esphome/
+*.bin
+
+# Local secrets — если вынесете пароли в secrets.yaml, он не должен попасть в git
+secrets.yaml
