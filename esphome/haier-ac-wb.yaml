@@ -3,6 +3,12 @@
 # Плата: Seeed Studio XIAO ESP32-C6
 # Компонент: paveldn/haier-esphome (НЕ встроенный `haier` из ESPHome!)
 #
+# v6.1 — добавлен провижининг через открытую точку доступа: WiFi (основная +
+# резервная), MQTT, OTA-пароль и пароль веб-морды теперь вводятся через
+# веб-форму на самом устройстве, а не прописываются в этом файле. Кнопка BOOT
+# на плате (удержание 5 сек) сбрасывает всё это к заводскому состоянию.
+# Подробности — README.md и wirenboard/PROVISIONING.md в этом репозитории.
+#
 # Что получается на выходе:
 #   - В веб-интерфейсе Wiren Board три карточки устройств:
 #       haier_ac          — основная (питание/режим/температура/вентилятор/жалюзи/программа)
@@ -11,19 +17,19 @@
 #   - Готово к выгрузке в Яндекс Алису через wb-mqtt-alice
 #     (JSON capability лежит рядом: wirenboard/alice-device.json)
 #
-# ПЕРЕД ПРОШИВКОЙ ЗАМЕНИТЕ ВСЁ, ЧТО ПОМЕЧЕНО:  <<< ЗАМЕНИТЬ
-# Никаких других обязательных правок нет.
+# ПЕРЕД ПЕРВОЙ ПРОШИВКОЙ (по USB) МЕНЯТЬ НИЧЕГО НЕ НУЖНО — все секреты
+# вводятся один раз через открытую точку доступа "<device_name>-setup" после
+# первого включения. Единственное, что стоит проверить заранее — протокол
+# кондиционера (protocol: ниже, см. пояснение) и пины UART под вашу плату.
 # =============================================================================
 
 substitutions:
-  # Имя узла ESPHome (mDNS/OTA). Только латиница-цифры-дефис.
+  # Имя узла ESPHome (mDNS/OTA) и SSID точки доступа настройки.
+  # Только латиница-цифры-дефис.
   device_name: haier-ac
   device_friendly_name: "Haier AC"
   project_name: haier.uart
-  project_version: "3.18-wb-clean-program"
-
-  # IP вашего контроллера Wiren Board (брокер MQTT).            <<< ЗАМЕНИТЬ
-  wb_mqtt_broker: "192.168.X.X"
+  project_version: "6.1-wb-provisioning"
 
   # Имена MQTT-устройств в Wiren Board (/devices/<имя>/...).
   # Можно оставить как есть. Если кондиционеров несколько —
@@ -39,6 +45,12 @@ esphome:
     name: ${project_name}
     version: ${project_version}
 
+  # Наш провижининг-модуль: NVS-хранилище секретов + веб-форма настройки.
+  # Не содержит ничего специфичного для Haier — можно переиспользовать
+  # в других проектах как есть.
+  includes:
+    - includes/wb_provision.h
+
   # --- Специфика платы XIAO ESP32-C6 ---
   # У неё есть RF-переключатель внутренняя/внешняя антенна.
   # GPIO3 = питание переключателя, GPIO14 = выбор антенны:
@@ -46,12 +58,55 @@ esphome:
   #   output.turn_on  antenna_select → ВНЕШНЯЯ (u.FL разъём)
   # Если кондиционер далеко от роутера и сигнал < -75 dBm —
   # подключите внешнюю антенну и поменяйте turn_off на turn_on ниже.
-  # Для ДРУГИХ плат ESP32 просто удалите on_boot и блок output: с этими пинами.
+  # Для ДРУГИХ плат ESP32 просто удалите этот on_boot и блок output: с этими пинами.
   on_boot:
     - priority: -100
       then:
         - output.turn_off: rf_switch_enable
         - output.turn_off: antenna_select
+
+    # ---------------------------------------------------------------------
+    # Провижининг: применяем сохранённые в NVS секреты к уже созданным (но
+    # ещё не запущенным) компонентам ДО того, как они сами попытаются
+    # подключиться/авторизоваться. Приоритет 900 > WIFI(250) в очереди
+    # setup() — это гарантированно раньше, чем WiFi/MQTT/веб-сервер начнут
+    # что-либо делать с сетью. Если "provisioned" ещё не выставлен (первое
+    # включение или после сброса) — просто остаёмся с пустым SSID, ESPHome
+    # автоматически поднимет только AP (${device_name}-setup, без пароля).
+    # ---------------------------------------------------------------------
+    - priority: 900
+      then:
+        - lambda: |-
+            if (wbprov::is_provisioned()) {
+              id(wifi_comp).clear_sta();
+
+              esphome::wifi::WiFiAP sta1;
+              sta1.set_ssid(wbprov::get_str("wifi1_ssid"));
+              sta1.set_password(wbprov::get_str("wifi1_pass"));
+              sta1.set_priority(2);
+              id(wifi_comp).add_sta(sta1);
+
+              if (wbprov::get_bool("wifi2_enabled", false)) {
+                esphome::wifi::WiFiAP sta2;
+                sta2.set_ssid(wbprov::get_str("wifi2_ssid"));
+                sta2.set_password(wbprov::get_str("wifi2_pass"));
+                sta2.set_priority(1);
+                id(wifi_comp).add_sta(sta2);
+              }
+
+              id(mqtt_client).set_broker_address(wbprov::get_str("mqtt_host"));
+              id(mqtt_client).set_username(wbprov::get_str("mqtt_user"));
+              id(mqtt_client).set_password(wbprov::get_str("mqtt_pass"));
+            }
+
+            id(ws_base).set_auth_username(wbprov::get_str("web_user", "admin"));
+            id(ws_base).set_auth_password(wbprov::get_str("web_pass", "changeme-web"));
+            id(ota_esphome).set_auth_password(wbprov::get_str("ota_pass", "changeme-ota"));
+
+            // Провижининг-форма доступна ВСЕГДА (и по WiFi, и через AP) —
+            // удобно перепривязать устройство к другому брокеру/сети, не
+            // сбрасывая его полностью.
+            wbprov::register_routes(id(ws_base));
 
 esp32:
   board: seeed_xiao_esp32c6
@@ -74,66 +129,53 @@ logger:
 
 ota:
   - platform: esphome
-    password: "CHANGE_ME_OTA_PASSWORD"          # <<< ЗАМЕНИТЬ (пароль OTA-прошивки)
+    id: ota_esphome
+    # Пустая строка (не отсутствие ключа!) включает код авторизации без
+    # значения по умолчанию — реальный пароль задаётся из NVS в on_boot
+    # выше через id(ota_esphome).set_auth_password(...). Это официально
+    # документированный в исходниках ESPHome паттерн для runtime-пароля.
+    password: ""
   - platform: web_server                        # прошивка .bin через браузер
 
-# Веб-морда ESP на порту 80: статус, ручное управление, OTA.
-# Удобно для диагностики, когда MQTT недоступен.
+# Веб-морда ESP на порту 80: статус, ручное управление, OTA, провижининг-форма.
+# web_server_base объявлен явно (id: ws_base), чтобы наш провижининг-модуль
+# мог добавить свои маршруты /wbprovision на ТОТ ЖЕ AsyncWebServer.
+web_server_base:
+  id: ws_base
+
 web_server:
+  web_server_base_id: ws_base
   port: 80
   version: 3
   local: true
   include_internal: true
   auth:
-    username: "admin"                           # <<< ЗАМЕНИТЬ
-    password: "CHANGE_ME_WEB_PASSWORD"          # <<< ЗАМЕНИТЬ
+    # Реальные значения — из NVS (см. on_boot выше). Плейсхолдеры здесь
+    # только чтобы пройти валидацию конфига (непустая строка обязательна).
+    username: "admin"
+    password: "changeme-web-placeholder"
 
 wifi:
+  id: wifi_comp
   fast_connect: false
   output_power: 14.0        # dBm; 14 достаточно и меньше греет плату
   power_save_mode: NONE     # НЕ включайте power save — растёт задержка команд
-  reboot_timeout: 5min      # нет WiFi 5 минут → перезагрузка
+  reboot_timeout: 0s        # не перезагружаться из-за отсутствия сети — иначе
+                            # не успеете открыть форму настройки на новом устройстве
 
-  # Если у устройства статический IP — укажите его здесь же, чтобы
-  # `esphome upload` находил плату без mDNS (mdns у нас выключен!):
-  use_address: 192.168.X.X                      # <<< ЗАМЕНИТЬ (IP этой ESP)
-
-  # Можно указать НЕСКОЛЬКО сетей. ESP выберет ту, у которой выше priority
-  # (число больше = приоритетнее). Это страховка: если основная сеть
-  # недоступна, плата подключится к запасной и не потеряется.
-  networks:
-    - ssid: "CHANGE_ME_MAIN_SSID"               # <<< ЗАМЕНИТЬ (основная сеть)
-      password: "CHANGE_ME_MAIN_PASS"           # <<< ЗАМЕНИТЬ
-      priority: 2
-      # Статический IP надёжнее DHCP для управления с контроллера.
-      # Удалите блок manual_ip, если хотите DHCP.
-      manual_ip:
-        static_ip: 192.168.X.X                  # <<< ЗАМЕНИТЬ
-        gateway: 192.168.X.1                    # <<< ЗАМЕНИТЬ
-        subnet: 255.255.255.0
-        dns1: 192.168.X.1                       # <<< ЗАМЕНИТЬ
-
-    # Запасная сеть (необязательно, но настоятельно рекомендуем —
-    # не потеряете устройство при смене основной сети).
-    - ssid: "CHANGE_ME_BACKUP_SSID"             # <<< ЗАМЕНИТЬ или удалить блок
-      password: "CHANGE_ME_BACKUP_PASS"
-      priority: 1
-      manual_ip:
-        static_ip: 192.168.X.X
-        gateway: 192.168.X.1
-        subnet: 255.255.255.0
-        dns1: 192.168.X.1
-
-  # Если ESP не нашла ни одну сеть — поднимет свою точку доступа,
-  # чтобы вы могли подключиться и перепрошить через captive portal.
+  # Никаких статических networks: здесь больше нет — они полностью заменены
+  # на wbprov::get_str(...)+id(wifi_comp).add_sta(...) в on_boot выше.
+  # Единственное, что остаётся статичным — открытая точка доступа настройки:
   ap:
-    ssid: "${device_name} Fallback"
-    password: "CHANGE_ME_AP_PASS"               # <<< ЗАМЕНИТЬ (мин. 8 символов)
+    ssid: "${device_name}-setup"
+    # Пароль сознательно не задан → точка доступа ОТКРЫТАЯ (по вашему запросу).
+    # Подключитесь к ней и откройте http://192.168.4.1/wbprovision
 
 captive_portal:
 
 # mDNS выключен сознательно: в связке с WB он не нужен (все по MQTT),
-# а в изолированных IoT-сетях только мешает. Поэтому use_address выше обязателен.
+# а в изолированных IoT-сетях только мешает. Устройство настраивается через
+# open AP + web-форму, поэтому mDNS для discovery тоже не требуется.
 mdns:
   disabled: true
 
@@ -173,14 +215,18 @@ globals:
 # WB-конвенция топиков:  /devices/<device>/controls/<control>         — состояние (retained)
 #                        /devices/<device>/controls/<control>/on      — команда
 #                        /devices/<device>/controls/<control>/meta    — описание контрола (JSON)
+#
+# broker/username/password ниже — плейсхолдеры для прохождения валидации
+# конфига (broker обязателен и не может быть пустым). Реальные значения из
+# NVS применяются в on_boot (priority 900) выше, до того как MQTT-компонент
+# успевает попытаться подключиться.
 # =============================================================================
 mqtt:
-  broker: ${wb_mqtt_broker}
+  id: mqtt_client
+  broker: "0.0.0.0"
   port: 1883
-  # Если на брокере WB включена авторизация для сетевых клиентов —
-  # укажите логин/пароль. Если анонимный доступ разрешён — удалите обе строки.
-  username: "CHANGE_ME_MQTT_USER"               # <<< ЗАМЕНИТЬ или удалить
-  password: "CHANGE_ME_MQTT_PASS"               # <<< ЗАМЕНИТЬ или удалить
+  username: ""
+  password: ""
   discovery: false        # HA-discovery не нужен, у нас WB-конвенция
   discover_ip: false
   topic_prefix: "esphome/${device_name}"   # сюда уходит только служебное
@@ -830,6 +876,29 @@ sensor:
           - heartbeat: 60s
 
 binary_sensor:
+  # Кнопка BOOT, уже распаянная на плате XIAO ESP32-C6 (GPIO9) — отдельного
+  # провода не нужно. Удержание 5 секунд стирает наш NVS-namespace ("wbcfg":
+  # WiFi/MQTT/OTA/веб-пароли) и перезагружает плату — она снова поднимет
+  # открытую точку доступа "${device_name}-setup", как будто только что
+  # распакована. Другие NVS-данные ESPHome (например, слот OTA) не трогает.
+  # На другой плате замените pin на любой свободный GPIO с кнопкой на GND.
+  - platform: gpio
+    id: bs_factory_reset_button
+    internal: true
+    pin:
+      number: GPIO9
+      mode: INPUT_PULLUP
+      inverted: true
+    filters:
+      - delayed_on: 5s
+    on_press:
+      then:
+        - lambda: |-
+            wbprov::factory_reset();
+        - delay: 200ms
+        - lambda: |-
+            esp_restart();
+
   - platform: haier
     haier_id: haier_ac
 
