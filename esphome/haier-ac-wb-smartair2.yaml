@@ -1,0 +1,993 @@
+# =============================================================================
+# Haier (smartAir2) кондиционер → Wiren Board по MQTT, без Home Assistant
+# Плата: Seeed Studio XIAO ESP32-C6
+# Компонент: paveldn/haier-esphome (НЕ встроенный `haier` из ESPHome!)
+#
+# Это ВАРИАНТ ДЛЯ ПРОТОКОЛА smartAir2 (старые модели Haier с приложением
+# SmartAir2). Для новых моделей с приложением hOn используйте соседний
+# haier-ac-wb.yaml — там доступно заметно больше данных и функций.
+#
+# Карточки Wiren Board здесь 1-в-1 с hOn-вариантом (те же топики, те же meta,
+# тот же alice-device.json подходит без изменений), но протокол smartAir2
+# физически умеет меньше. Полный список отличий:
+#
+#   ЕСТЬ на smartAir2 (в этом файле включён ВЕСЬ возможный набор сущностей):
+#     - climate: питание, режимы OFF/HEAT_COOL/COOL/HEAT/DRY/FAN_ONLY,
+#       целевая/текущая температура, вентилятор, качание жалюзи
+#       OFF/VERTICAL/HORIZONTAL/BOTH, пресеты AWAY/BOOST/COMFORT,
+#       wifi_signal, display, alternative_swing_control
+#     - switch (haier): display (дисплей), health_mode (ионизация)
+#     - базовые действия: power_on/off/toggle, display_on/off, health_on/off
+#
+#   НЕТ на smartAir2 (это ограничение протокола, только hOn):
+#     - вся диагностика блока: температуры контуров, частота/статус
+#       компрессора, разморозка, статус вентилятора
+#     - коды ошибок кондиционера (on_alarm_start/end)
+#     - самоочистка и стерилизация 56°C, статус очистки
+#     - пищалка (beeper) и тихий режим (quiet_mode)
+#     - позиционирование жалюзи по конкретным положениям
+#       (set_vertical/horizontal_airflow), preset SLEEP
+#
+#   Соответствующие контролы в карточках WB ОСТАВЛЕНЫ (чтобы карточки и
+#   Алиса-конфиг не отличались от hOn-варианта), но данных в них не будет,
+#   а команды в них логируются как неподдерживаемые. Не нужны — удалите
+#   их meta-публикации из publish_wb_meta ниже.
+#
+#   "Сон" (program=eco) эмулируется: вентилятор LOW + дисплей выкл
+#   (quiet и preset SLEEP в smartAir2 отсутствуют).
+#
+# Провижининг тот же, что и в hOn-варианте (v6.1): WiFi (основная + резервная),
+# MQTT, OTA-пароль и пароль веб-морды вводятся через веб-форму на открытой
+# точке доступа "<device_name>-setup" после первого включения. Кнопка BOOT
+# (удержание 5 сек) сбрасывает всё к заводскому состоянию.
+# Подробности — README.md и wirenboard/PROVISIONING.md.
+#
+# ПЕРЕД ПЕРВОЙ ПРОШИВКОЙ (по USB) МЕНЯТЬ НИЧЕГО НЕ НУЖНО — секреты вводятся
+# через веб-форму. Проверьте заранее только пины UART под вашу плату и,
+# если swing не заработает, параметр alternative_swing_control ниже.
+# =============================================================================
+
+substitutions:
+  # Имя узла ESPHome (mDNS/OTA) и SSID точки доступа настройки.
+  # Только латиница-цифры-дефис.
+  device_name: haier-ac
+  device_friendly_name: "Haier AC"
+  project_name: haier.uart
+  project_version: "6.1-wb-smartair2"
+
+  # Имена MQTT-устройств в Wiren Board (/devices/<имя>/...).
+  # Можно оставить как есть. Если кондиционеров несколько —
+  # дайте каждому уникальные имена (haier_ac_bedroom и т.п.).
+  wb_device_main: haier_ac
+  wb_device_service: haier_ac_service
+  wb_device_diag: haier_ac_diag
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${device_friendly_name}
+  project:
+    name: ${project_name}
+    version: ${project_version}
+
+  # Наш провижининг-модуль: NVS-хранилище секретов + веб-форма настройки.
+  # Не содержит ничего специфичного для Haier — можно переиспользовать
+  # в других проектах как есть.
+  includes:
+    - includes/wb_provision.h
+
+  # --- Специфика платы XIAO ESP32-C6 ---
+  # У неё есть RF-переключатель внутренняя/внешняя антенна.
+  # GPIO3 = питание переключателя, GPIO14 = выбор антенны:
+  #   output.turn_off antenna_select → ВНУТРЕННЯЯ антенна
+  #   output.turn_on  antenna_select → ВНЕШНЯЯ (u.FL разъём)
+  # Если кондиционер далеко от роутера и сигнал < -75 dBm —
+  # подключите внешнюю антенну и поменяйте turn_off на turn_on ниже.
+  # Для ДРУГИХ плат ESP32 просто удалите этот on_boot и блок output: с этими пинами.
+  on_boot:
+    - priority: -100
+      then:
+        - output.turn_off: rf_switch_enable
+        - output.turn_off: antenna_select
+
+    # ---------------------------------------------------------------------
+    # Провижининг: применяем сохранённые в NVS секреты к уже созданным (но
+    # ещё не запущенным) компонентам ДО того, как они сами попытаются
+    # подключиться/авторизоваться. Приоритет 900 > WIFI(250) в очереди
+    # setup() — это гарантированно раньше, чем WiFi/MQTT/веб-сервер начнут
+    # что-либо делать с сетью. Если "provisioned" ещё не выставлен (первое
+    # включение или после сброса) — просто остаёмся с пустым SSID, ESPHome
+    # автоматически поднимет только AP (${device_name}-setup, без пароля).
+    # ---------------------------------------------------------------------
+    - priority: 900
+      then:
+        - lambda: |-
+            if (wbprov::is_provisioned()) {
+              id(wifi_comp).clear_sta();
+
+              esphome::wifi::WiFiAP sta1;
+              sta1.set_ssid(wbprov::get_str("wifi1_ssid"));
+              sta1.set_password(wbprov::get_str("wifi1_pass"));
+              sta1.set_priority(2);
+              id(wifi_comp).add_sta(sta1);
+
+              if (wbprov::get_bool("wifi2_enabled", false)) {
+                esphome::wifi::WiFiAP sta2;
+                sta2.set_ssid(wbprov::get_str("wifi2_ssid"));
+                sta2.set_password(wbprov::get_str("wifi2_pass"));
+                sta2.set_priority(1);
+                id(wifi_comp).add_sta(sta2);
+              }
+
+              id(mqtt_client).set_broker_address(wbprov::get_str("mqtt_host"));
+              id(mqtt_client).set_username(wbprov::get_str("mqtt_user"));
+              id(mqtt_client).set_password(wbprov::get_str("mqtt_pass"));
+            }
+
+            id(ws_base).set_auth_username(wbprov::get_str("web_user", "admin"));
+            id(ws_base).set_auth_password(wbprov::get_str("web_pass", "changeme-web"));
+            id(ota_esphome).set_auth_password(wbprov::get_str("ota_pass", "changeme-ota"));
+
+            // Провижининг-форма доступна ВСЕГДА (и по WiFi, и через AP) —
+            // удобно перепривязать устройство к другому брокеру/сети, не
+            // сбрасывая его полностью.
+            wbprov::register_routes(id(ws_base));
+
+esp32:
+  board: seeed_xiao_esp32c6
+  variant: esp32c6
+  framework:
+    type: esp-idf   # для C6 только esp-idf, arduino не поддерживается
+
+external_components:
+  # Вариант 1 (рекомендуется для старта) — тянуть компонент с GitHub:
+  - source: github://paveldn/haier-esphome
+    components: [haier]
+  # Вариант 2 (если хотите зафиксировать версию навсегда) — локальный чекаут
+  # репозитория paveldn/haier-esphome рядом с этим YAML:
+  # - source:
+  #     type: local
+  #     path: ./haier-esphome
+
+logger:
+  level: WARN   # DEBUG сильно шумит по UART-обмену, включайте только для отладки
+
+ota:
+  - platform: esphome
+    id: ota_esphome
+    # Пустая строка (не отсутствие ключа!) включает код авторизации без
+    # значения по умолчанию — реальный пароль задаётся из NVS в on_boot
+    # выше через id(ota_esphome).set_auth_password(...). Это официально
+    # документированный в исходниках ESPHome паттерн для runtime-пароля.
+    password: ""
+  - platform: web_server                        # прошивка .bin через браузер
+
+# Веб-морда ESP на порту 80: статус, ручное управление, OTA, провижининг-форма.
+# web_server_base объявлен явно (id: ws_base), чтобы наш провижининг-модуль
+# мог добавить свои маршруты /wbprovision на ТОТ ЖЕ AsyncWebServer.
+web_server_base:
+  id: ws_base
+
+web_server:
+  web_server_base_id: ws_base
+  port: 80
+  version: 3
+  local: true
+  include_internal: true
+  auth:
+    # Реальные значения — из NVS (см. on_boot выше). Плейсхолдеры здесь
+    # только чтобы пройти валидацию конфига (непустая строка обязательна).
+    username: "admin"
+    password: "changeme-web-placeholder"
+
+wifi:
+  id: wifi_comp
+  fast_connect: false
+  output_power: 14.0        # dBm; 14 достаточно и меньше греет плату
+  power_save_mode: NONE     # НЕ включайте power save — растёт задержка команд
+  reboot_timeout: 0s        # не перезагружаться из-за отсутствия сети — иначе
+                            # не успеете открыть форму настройки на новом устройстве
+
+  # Никаких статических networks: здесь больше нет — они полностью заменены
+  # на wbprov::get_str(...)+id(wifi_comp).add_sta(...) в on_boot выше.
+  # Единственное, что остаётся статичным — открытая точка доступа настройки:
+  ap:
+    ssid: "${device_name}-setup"
+    # Пароль сознательно не задан → точка доступа ОТКРЫТАЯ (по вашему запросу).
+    # Подключитесь к ней и откройте http://192.168.4.1/wbprovision
+
+captive_portal:
+
+# mDNS выключен сознательно: в связке с WB он не нужен (все по MQTT),
+# а в изолированных IoT-сетях только мешает. Устройство настраивается через
+# open AP + web-форму, поэтому mDNS для discovery тоже не требуется.
+mdns:
+  disabled: true
+
+safe_mode:
+
+# ВАЖНО: блока api: здесь НЕТ сознательно — интеграция чисто MQTT-шная,
+# Home Assistant не требуется. Если HA всё же нужен параллельно — добавьте
+# стандартный блок api: обратно, одно другому не мешает.
+
+globals:
+  # Флаг ночного режима. restore_value: yes → переживает перезагрузку ESP
+  # (хранится в NVS). Это позволяет "Сну" оставаться активным профилем
+  # даже после отключения питания.
+  - id: night_mode_on
+    type: bool
+    restore_value: yes
+    initial_value: 'false'
+
+  - id: was_ac_on
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+# =============================================================================
+# MQTT: сердце интеграции с Wiren Board.
+# WB-конвенция топиков:  /devices/<device>/controls/<control>         — состояние (retained)
+#                        /devices/<device>/controls/<control>/on      — команда
+#                        /devices/<device>/controls/<control>/meta    — описание контрола (JSON)
+#
+# broker/username/password ниже — плейсхолдеры для прохождения валидации
+# конфига (broker обязателен и не может быть пустым). Реальные значения из
+# NVS применяются в on_boot (priority 900) выше, до того как MQTT-компонент
+# успевает попытаться подключиться.
+# =============================================================================
+mqtt:
+  id: mqtt_client
+  broker: "0.0.0.0"
+  port: 1883
+  username: ""
+  password: ""
+  discovery: false        # HA-discovery не нужен, у нас WB-конвенция
+  discover_ip: false
+  topic_prefix: "esphome/${device_name}"   # сюда уходит только служебное
+  log_topic: null
+
+  # Механизм "device offline" по-вайренбордовски: непустой payload в
+  # /devices/X/meta/error подсвечивает устройство красным в веб-интерфейсе WB.
+  # birth (подключились) — чистим ошибку; will/shutdown (умерли) — ставим "r".
+  birth_message:
+    topic: /devices/${wb_device_main}/meta/error
+    payload: ""
+    retain: true
+
+  will_message:
+    topic: /devices/${wb_device_main}/meta/error
+    payload: "r"
+    retain: true
+
+  shutdown_message:
+    topic: /devices/${wb_device_main}/meta/error
+    payload: "r"
+    retain: true
+
+  on_connect:
+    - script.execute: publish_wb_meta
+
+  # ---------------------------------------------------------------------------
+  # Приём команд из WB (и из Алисы через wb-mqtt-alice — она пишет в те же /on).
+  # Обратите внимание: климат-компонент (mode/target_temperature/fan_mode/
+  # swing_mode) подписан на свои /on топики сам, через MQTT-параметры climate
+  # ниже. Здесь только то, чего в климат-компоненте нет.
+  # ---------------------------------------------------------------------------
+  on_message:
+    # Питание как отдельный switch (Алиса шлёт "1"/"0")
+    - topic: /devices/${wb_device_main}/controls/power/on
+      then:
+        - if:
+            condition:
+              lambda: 'return x == "1" || x == "ON" || x == "on" || x == "true";'
+            then:
+              - climate.haier.power_on: haier_ac
+            else:
+              - climate.haier.power_off: haier_ac
+
+    # Качание жалюзи как простой вкл/выкл (удобно для Алисы-toggle)
+    - topic: /devices/${wb_device_main}/controls/swing/on
+      then:
+        - if:
+            condition:
+              lambda: 'return x == "1" || x == "ON" || x == "on" || x == "true";'
+            then:
+              - switch.turn_on: sw_swing
+            else:
+              - switch.turn_off: sw_swing
+
+    # -------------------------------------------------------------------------
+    # "Программа" — единственный пользовательский селектор режимов работы:
+    #   eco    = Сон (smartAir2-эмуляция): вентилятор LOW + дисплей выкл
+    #   normal = обычный режим
+    #   turbo  = BOOST
+    # В Алисе это mode-capability instance=program со значениями eco/normal/turbo
+    # (см. wirenboard/alice-device.json).
+    #
+    # Пустые / неизвестные retained-команды игнорируются, чтобы старый мусор
+    # в брокере не сбрасывал Сон обратно в "обычный" при рестарте.
+    # -------------------------------------------------------------------------
+    - topic: /devices/${wb_device_main}/controls/program/on
+      then:
+        - if:
+            condition:
+              lambda: 'return x == "eco" || x == "sleep" || x == "SLEEP";'
+            then:
+              - switch.turn_on: sw_night
+            else:
+              - if:
+                  condition:
+                    lambda: 'return x == "turbo" || x == "boost" || x == "BOOST";'
+                  then:
+                    - if:
+                        condition:
+                          lambda: 'return id(night_mode_on);'
+                        then:
+                          - switch.turn_off: sw_night
+                    - switch.turn_on: sw_turbo
+                  else:
+                    - if:
+                        condition:
+                          lambda: 'return x == "normal";'
+                        then:
+                          - if:
+                              condition:
+                                lambda: 'return id(night_mode_on);'
+                              then:
+                                - switch.turn_off: sw_night
+                          - switch.turn_off: sw_turbo
+                        else:
+                          - logger.log:
+                              level: WARN
+                              format: "Ignored unknown program command"
+
+    # Сервисные тумблеры
+    - topic: /devices/${wb_device_service}/controls/display/on
+      then:
+        - if:
+            condition:
+              lambda: 'return x == "1" || x == "ON" || x == "on" || x == "true";'
+            then:
+              - switch.turn_on: sw_display
+            else:
+              - switch.turn_off: sw_display
+
+    - topic: /devices/${wb_device_service}/controls/health_mode/on
+      then:
+        - if:
+            condition:
+              lambda: 'return x == "1" || x == "ON" || x == "on" || x == "true";'
+            then:
+              - switch.turn_on: sw_health_mode
+            else:
+              - switch.turn_off: sw_health_mode
+
+    # -------------------------------------------------------------------------
+    # Команды, которых у протокола smartAir2 физически НЕТ (только hOn).
+    # Топики оставлены, чтобы карточки WB были 1-в-1 с hOn-вариантом,
+    # но действие невозможно — только предупреждение в лог.
+    # -------------------------------------------------------------------------
+    - topic: /devices/${wb_device_service}/controls/beeper/on
+      then:
+        - logger.log:
+            level: WARN
+            format: "Beeper control is not supported by smartAir2 protocol"
+
+    - topic: /devices/${wb_device_service}/controls/self_cleaning/on
+      then:
+        - logger.log:
+            level: WARN
+            format: "Self-cleaning is not supported by smartAir2 protocol"
+
+    - topic: /devices/${wb_device_service}/controls/steri_cleaning/on
+      then:
+        - logger.log:
+            level: WARN
+            format: "Steri-cleaning is not supported by smartAir2 protocol"
+
+    - topic: /devices/${wb_device_main}/controls/vertical_airflow/on
+      then:
+        - logger.log:
+            level: WARN
+            format: "Vertical airflow position is not supported by smartAir2 protocol"
+
+    - topic: /devices/${wb_device_main}/controls/horizontal_airflow/on
+      then:
+        - logger.log:
+            level: WARN
+            format: "Horizontal airflow position is not supported by smartAir2 protocol"
+
+interval:
+  # Переопубликация meta раз в 5 минут: если WB перезагрузился и потерял
+  # retained (или брокер почистили) — карточки восстановятся сами.
+  - interval: 5min
+    then:
+      - script.execute: publish_wb_meta
+
+  # Антизалипание состояний: даже если какое-то событие потерялось,
+  # раз в 30 секунд WB получит актуальную картину.
+  - interval: 30s
+    then:
+      - script.execute: publish_wb_states
+
+script:
+  # ---------------------------------------------------------------------------
+  # Публикация СОСТОЯНИЙ в WB (retained). Всё, что не публикуется климат-
+  # компонентом самостоятельно через state_topic.
+  # ---------------------------------------------------------------------------
+  - id: publish_wb_states
+    mode: queued
+    max_runs: 2
+    then:
+      - mqtt.publish:
+          topic: /devices/${wb_device_main}/controls/power
+          payload: !lambda |-
+            return id(haier_ac).mode == CLIMATE_MODE_OFF ? std::string("0") : std::string("1");
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_main}/controls/swing
+          payload: !lambda |-
+            return id(haier_ac).swing_mode == CLIMATE_SWING_OFF ? std::string("0") : std::string("1");
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_main}/controls/program
+          payload: !lambda |-
+            if (id(night_mode_on)) return std::string("eco");
+
+            bool boost = id(haier_ac).preset.has_value() &&
+                         *id(haier_ac).preset == climate::CLIMATE_PRESET_BOOST;
+
+            if (boost) return std::string("turbo");
+
+            return std::string("normal");
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_service}/controls/display
+          payload: !lambda |-
+            return id(sw_display).state ? std::string("1") : std::string("0");
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_service}/controls/health_mode
+          payload: !lambda |-
+            return id(sw_health_mode).state ? std::string("1") : std::string("0");
+          retain: true
+
+  # ---------------------------------------------------------------------------
+  # Публикация META (описаний контролов) — это то, из чего WB строит карточки.
+  # Формат meta: JSON с type/readonly/order/title/enum — см. документацию
+  # Wiren Board MQTT Conventions.
+  #
+  # ВНИМАНИЕ: карточки намеренно 1-в-1 с hOn-вариантом. Контролы, которые
+  # smartAir2 не умеет (beeper, очистки, позиционные жалюзи, вся телеметрия
+  # компрессора/контуров), останутся пустыми. Не нужны — удалите их meta ниже.
+  # ---------------------------------------------------------------------------
+  - id: publish_wb_meta
+    mode: restart
+    then:
+      - delay: 2s
+
+      # =====================================================
+      # Блок очистки retained-«призраков» от старых версий прошивки.
+      # Пустой retained-payload удаляет топик из брокера.
+      # НОВЫМ ПОЛЬЗОВАТЕЛЯМ ЭТОТ БЛОК НЕ НУЖЕН — можете удалить всё до
+      # комментария "Основная карточка". Вреда от него, впрочем, тоже нет.
+      # =====================================================
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/preset/meta", payload: "", retain: true }
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/preset", payload: "", retain: true }
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/preset/on", payload: "", retain: true }
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/turbo/meta", payload: "", retain: true }
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/turbo", payload: "", retain: true }
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/turbo/on", payload: "", retain: true }
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/quiet/meta", payload: "", retain: true }
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/quiet", payload: "", retain: true }
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/quiet/on", payload: "", retain: true }
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/quiet_mode/meta", payload: "", retain: true }
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/quiet_mode", payload: "", retain: true }
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/quiet_mode/on", payload: "", retain: true }
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/night/meta", payload: "", retain: true }
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/night", payload: "", retain: true }
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/night/on", payload: "", retain: true }
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/night_mode/meta", payload: "", retain: true }
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/night_mode", payload: "", retain: true }
+      - mqtt.publish: { topic: "/devices/${wb_device_main}/controls/night_mode/on", payload: "", retain: true }
+
+      # =====================================================
+      # Основная карточка
+      # =====================================================
+      - mqtt.publish:
+          topic: /devices/${wb_device_main}/meta
+          payload: '{"driver":"esp32_haier_esphome","title":{"ru":"Кондиционер","en":"Air Conditioner"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_main}/controls/power/meta
+          payload: '{"type":"switch","readonly":false,"order":1,"title":{"ru":"Питание","en":"Power"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_main}/controls/mode/meta
+          payload: '{"type":"text","readonly":false,"order":2,"title":{"ru":"Режим","en":"Mode"},"enum":{"off":{"ru":"Выключен","en":"Off"},"heat_cool":{"ru":"Авто","en":"Auto"},"cool":{"ru":"Охлаждение","en":"Cool"},"heat":{"ru":"Обогрев","en":"Heat"},"dry":{"ru":"Осушение","en":"Dry"},"fan_only":{"ru":"Вентиляция","en":"Fan only"}}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_main}/controls/target_temperature/meta
+          payload: '{"type":"range","readonly":false,"min":16,"max":30,"units":"deg C","order":3,"title":{"ru":"Заданная температура","en":"Target temperature"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_main}/controls/current_temperature/meta
+          payload: '{"type":"value","readonly":true,"precision":0.1,"units":"deg C","order":4,"title":{"ru":"Температура в комнате","en":"Room temperature"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_main}/controls/fan_mode/meta
+          payload: '{"type":"text","readonly":false,"order":5,"title":{"ru":"Вентилятор","en":"Fan speed"},"enum":{"auto":{"ru":"Авто","en":"Auto"},"low":{"ru":"Низкая","en":"Low"},"medium":{"ru":"Средняя","en":"Medium"},"high":{"ru":"Высокая","en":"High"}}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_main}/controls/swing_mode/meta
+          payload: '{"type":"text","readonly":false,"order":6,"title":{"ru":"Качание жалюзи","en":"Swing"},"enum":{"off":{"ru":"Выключено","en":"Off"},"vertical":{"ru":"Вертикальное","en":"Vertical"},"horizontal":{"ru":"Горизонтальное","en":"Horizontal"},"both":{"ru":"Оба направления","en":"Both"}}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_main}/controls/swing/meta
+          payload: '{"type":"switch","readonly":false,"order":7,"title":{"ru":"Качание вкл/выкл","en":"Swing on/off"}}'
+          retain: true
+
+      # Позиционные жалюзи — только hOn; оставлены для идентичности карточек.
+      - mqtt.publish:
+          topic: /devices/${wb_device_main}/controls/vertical_airflow/meta
+          payload: '{"type":"text","readonly":false,"order":8,"title":{"ru":"Жалюзи вертикально","en":"Vertical louvre"},"enum":{"Health_Up":{"ru":"Мягко вверх","en":"Health up"},"Max_Up":{"ru":"Максимум вверх","en":"Max up"},"Up":{"ru":"Вверх","en":"Up"},"Center":{"ru":"Центр","en":"Center"},"Down":{"ru":"Вниз","en":"Down"},"Health_Down":{"ru":"Мягко вниз","en":"Health down"}}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_main}/controls/horizontal_airflow/meta
+          payload: '{"type":"text","readonly":false,"order":9,"title":{"ru":"Жалюзи горизонтально","en":"Horizontal louvre"},"enum":{"Max_Left":{"ru":"Максимум влево","en":"Max left"},"Left":{"ru":"Влево","en":"Left"},"Center":{"ru":"Центр","en":"Center"},"Right":{"ru":"Вправо","en":"Right"},"Max_Right":{"ru":"Максимум вправо","en":"Max right"}}}'
+          retain: true
+
+      # ЕДИНСТВЕННЫЙ user-facing селектор режима работы (см. комментарий выше).
+      - mqtt.publish:
+          topic: /devices/${wb_device_main}/controls/program/meta
+          payload: '{"type":"text","readonly":false,"order":10,"title":{"ru":"Режим работы","en":"Program"},"enum":{"eco":{"ru":"Сон","en":"Sleep"},"normal":{"ru":"Обычный","en":"Normal"},"turbo":{"ru":"Турбо","en":"Turbo"}}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_main}/controls/action/meta
+          payload: '{"type":"text","readonly":true,"order":13,"title":{"ru":"Сейчас работает","en":"Current action"},"enum":{"off":{"ru":"Выключен","en":"Off"},"cooling":{"ru":"Охлаждение","en":"Cooling"},"heating":{"ru":"Обогрев","en":"Heating"},"idle":{"ru":"Ожидание","en":"Idle"},"drying":{"ru":"Осушение","en":"Drying"},"fan":{"ru":"Вентиляция","en":"Fan"},"defrosting":{"ru":"Разморозка","en":"Defrosting"}}}'
+          retain: true
+
+      # Внешний датчик DS18B20 — ОПЦИОНАЛЕН. Если не ставите — удалите этот
+      # meta-блок и секции one_wire: + sensor dallas_temp ниже.
+      - mqtt.publish:
+          topic: /devices/${wb_device_main}/controls/external_temperature/meta
+          payload: '{"type":"value","readonly":true,"precision":0.1,"units":"deg C","order":16,"title":{"ru":"Датчик у кондиционера (DS18B20)","en":"External sensor (DS18B20)"}}'
+          retain: true
+
+      # =========================
+      # Сервисная карточка
+      # =========================
+      - mqtt.publish:
+          topic: /devices/${wb_device_service}/meta
+          payload: '{"driver":"esp32_haier_esphome","title":{"ru":"Кондиционер — сервис","en":"Air Conditioner Service"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_service}/controls/display/meta
+          payload: '{"type":"switch","readonly":false,"order":1,"title":{"ru":"Дисплей","en":"Display"}}'
+          retain: true
+
+      # beeper/self_cleaning/steri_cleaning — только hOn; оставлены для
+      # идентичности карточек, работать под smartAir2 не будут.
+      - mqtt.publish:
+          topic: /devices/${wb_device_service}/controls/beeper/meta
+          payload: '{"type":"switch","readonly":false,"order":2,"title":{"ru":"Звук кнопок","en":"Beeper"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_service}/controls/health_mode/meta
+          payload: '{"type":"switch","readonly":false,"order":3,"title":{"ru":"Health / UV","en":"Health mode"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_service}/controls/self_cleaning/meta
+          payload: '{"type":"pushbutton","readonly":false,"order":4,"title":{"ru":"Запустить самоочистку","en":"Start self-cleaning"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_service}/controls/steri_cleaning/meta
+          payload: '{"type":"pushbutton","readonly":false,"order":5,"title":{"ru":"Запустить 56°C Steri Clean","en":"Start 56C Steri Clean"}}'
+          retain: true
+
+      # =========================
+      # Карточка диагностики
+      # (телеметрия блока — hOn-only; под smartAir2 живыми останутся только
+      # WiFi/uptime/IP/MAC. Остальные метаданные оставлены для идентичности.)
+      # =========================
+      - mqtt.publish:
+          topic: /devices/${wb_device_diag}/meta
+          payload: '{"driver":"esp32_haier_esphome","title":{"ru":"Кондиционер — диагностика","en":"Air Conditioner Diagnostics"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_diag}/controls/outdoor_temperature/meta
+          payload: '{"type":"value","readonly":true,"precision":0.1,"units":"deg C","order":1,"title":{"ru":"Наружная температура","en":"Outdoor temperature"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_diag}/controls/compressor_frequency/meta
+          payload: '{"type":"value","readonly":true,"precision":1,"units":"Hz","order":2,"title":{"ru":"Частота компрессора","en":"Compressor frequency"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_diag}/controls/compressor_active/meta
+          payload: '{"type":"switch","readonly":true,"order":3,"title":{"ru":"Компрессор активен","en":"Compressor active"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_diag}/controls/defrost_active/meta
+          payload: '{"type":"switch","readonly":true,"order":4,"title":{"ru":"Разморозка активна","en":"Defrost active"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_diag}/controls/indoor_fan_active/meta
+          payload: '{"type":"switch","readonly":true,"order":5,"title":{"ru":"Внутренний вентилятор","en":"Indoor fan active"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_diag}/controls/indoor_coil_temperature/meta
+          payload: '{"type":"value","readonly":true,"precision":0.1,"units":"deg C","order":6,"title":{"ru":"Температура внутреннего теплообменника","en":"Indoor coil temperature"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_diag}/controls/outdoor_coil_temperature/meta
+          payload: '{"type":"value","readonly":true,"precision":0.1,"units":"deg C","order":7,"title":{"ru":"Температура наружного теплообменника","en":"Outdoor coil temperature"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_diag}/controls/outdoor_out_air_temperature/meta
+          payload: '{"type":"value","readonly":true,"precision":0.1,"units":"deg C","order":11,"title":{"ru":"Воздух на выходе наружного блока","en":"Outdoor outlet air temperature"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_diag}/controls/alarm_status/meta
+          payload: '{"type":"text","readonly":true,"order":20,"title":{"ru":"Ошибки кондиционера","en":"AC alarm status"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_diag}/controls/cleaning_status/meta
+          payload: '{"type":"text","readonly":true,"order":21,"title":{"ru":"Статус очистки","en":"Cleaning status"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_diag}/controls/wifi_signal/meta
+          payload: '{"type":"value","readonly":true,"precision":1,"units":"dBm","order":30,"title":{"ru":"Wi-Fi сигнал","en":"WiFi signal"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_diag}/controls/uptime/meta
+          payload: '{"type":"text","readonly":true,"order":31,"title":{"ru":"Время работы ESP","en":"ESP uptime"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_diag}/controls/ip_address/meta
+          payload: '{"type":"text","readonly":true,"order":32,"title":{"ru":"IP адрес","en":"IP address"}}'
+          retain: true
+
+      - mqtt.publish:
+          topic: /devices/${wb_device_diag}/controls/mac_address/meta
+          payload: '{"type":"text","readonly":true,"order":33,"title":{"ru":"MAC адрес","en":"MAC address"}}'
+          retain: true
+
+      - script.execute: publish_wb_states
+
+  # ---------------------------------------------------------------------------
+  # Профиль "Сон" под smartAir2: у протокола нет quiet_mode и preset SLEEP,
+  # поэтому эмулируем минимально шумный профиль: вентилятор LOW + дисплей выкл.
+  # ВАЖНО (проверено живыми тестами на hOn): стартовая раскрутка вентилятора
+  # зашита в прошивку САМОГО КОНДИЦИОНЕРА и по UART не подавляется ничем.
+  # ---------------------------------------------------------------------------
+  - id: apply_night_start
+    mode: restart
+    then:
+      - climate.control:
+          id: haier_ac
+          fan_mode: "LOW"
+      - switch.turn_off: sw_display
+
+# --- Специфика XIAO ESP32-C6: управление RF-переключателем антенны ---
+# (см. комментарий в esphome: on_boot). Для других плат — удалить.
+output:
+  - platform: gpio
+    id: rf_switch_enable
+    pin: GPIO3
+
+  - platform: gpio
+    id: antenna_select
+    pin: GPIO14
+
+# Внешний датчик температуры DS18B20 (ОПЦИОНАЛЬНО).
+# Подключение: DATA → GPIO21, питание 3V3, подтяжка 4.7 кОм DATA→3V3 обязательна!
+# Если датчика нет — удалите one_wire: и sensor dallas_temp ниже.
+one_wire:
+  - platform: gpio
+    pin: GPIO21
+
+# =============================================================================
+# UART к кондиционеру.
+# Разъём в Haier обычно спрятан за декоративной крышкой внутреннего блока —
+# выглядит как USB-A, но это НЕ USB: внутри 5V / GND / TX / RX (TTL 3.3-5V).
+# Схемы распиновки — в документации paveldn/haier-esphome (docs).
+# TX платы → RX кондиционера, RX платы → TX кондиционера.
+# Пины ниже — для XIAO ESP32-C6; на другой плате замените на свои свободные.
+# =============================================================================
+uart:
+  - id: ac_uart
+    tx_pin: GPIO16
+    rx_pin: GPIO17
+    baud_rate: 9600
+    rx_buffer_size: 1024
+
+climate:
+  - platform: haier
+    id: haier_ac
+    name: "Кондиционер (AC)"
+    # protocol: smartair2 — для старых моделей с приложением SmartAir2.
+    # Для новых (приложение hOn) используйте соседний haier-ac-wb.yaml.
+    protocol: smartAir2
+    uart_id: ac_uart
+    answer_timeout: 300ms
+    # Часть smartAir2-кондиционеров использует альтернативное управление
+    # качанием жалюзи. Если swing не реагирует или работает неправильно —
+    # поменяйте на true (см. доки paveldn/haier-esphome).
+    alternative_swing_control: false
+    wifi_signal: true      # репортить уровень WiFi на дисплей кондиционера
+    display: false         # состояние дисплея по умолчанию
+
+    visual:
+      min_temperature: 16
+      max_temperature: 30
+      temperature_step: 1
+
+    supported_modes:
+      - "OFF"
+      - "HEAT_COOL"
+      - "COOL"
+      - "HEAT"
+      - "DRY"
+      - "FAN_ONLY"
+
+    supported_swing_modes:
+      - "OFF"
+      - "VERTICAL"
+      - "HORIZONTAL"
+      - "BOTH"
+
+    # Полный набор пресетов протокола smartAir2 (SLEEP здесь нет — он hOn-only)
+    supported_presets:
+      - "AWAY"
+      - "BOOST"
+      - "COMFORT"
+
+    # -------------------------------------------------------------------------
+    # Вот эта пачка топиков — то, что делает climate-компонент «родным» для WB:
+    # state_topic  → retained-состояние в /devices/.../controls/X
+    # command_topic → приём команд из /devices/.../controls/X/on
+    # Никакого Home Assistant между ними нет.
+    # -------------------------------------------------------------------------
+    mode_state_topic: /devices/${wb_device_main}/controls/mode
+    mode_command_topic: /devices/${wb_device_main}/controls/mode/on
+
+    target_temperature_state_topic: /devices/${wb_device_main}/controls/target_temperature
+    target_temperature_command_topic: /devices/${wb_device_main}/controls/target_temperature/on
+
+    current_temperature_state_topic: /devices/${wb_device_main}/controls/current_temperature
+
+    fan_mode_state_topic: /devices/${wb_device_main}/controls/fan_mode
+    fan_mode_command_topic: /devices/${wb_device_main}/controls/fan_mode/on
+
+    swing_mode_state_topic: /devices/${wb_device_main}/controls/swing_mode
+    swing_mode_command_topic: /devices/${wb_device_main}/controls/swing_mode/on
+
+    action_state_topic: /devices/${wb_device_main}/controls/action
+
+    on_state:
+      then:
+        - script.execute: publish_wb_states
+
+        # Edge-детектор ВЫКЛ→ВКЛ: если активен ночной режим, применяем профиль
+        # "Сон" при КАЖДОМ включении — в том числе с ИК-пульта или кнопки.
+        - lambda: |-
+            bool now_on = id(haier_ac).mode != CLIMATE_MODE_OFF;
+            if (now_on && !id(was_ac_on) && id(night_mode_on)) {
+              id(apply_night_start).execute();
+            }
+            id(was_ac_on) = now_on;
+
+    # on_alarm_start/on_alarm_end здесь НЕТ — коды ошибок доступны только
+    # на протоколе hOn (см. haier-ac-wb.yaml).
+
+sensor:
+  # haier-сенсоры (температуры контуров, компрессор и т.д.) — только hOn.
+  - platform: wifi_signal
+    name: "WiFi signal"
+    id: wifi_signal_db
+    update_interval: 60s
+    entity_category: diagnostic
+    state_topic: /devices/${wb_device_diag}/controls/wifi_signal
+
+  # Внешний DS18B20 (ОПЦИОНАЛЬНО, см. one_wire выше)
+  - platform: dallas_temp
+    id: external_temp
+    name: "Датчик у кондиционера (DS18B20)"
+    resolution: 12
+    update_interval: 2s
+    state_topic: /devices/${wb_device_main}/controls/external_temperature
+    filters:
+      # Публикуем при изменении на 0.1° ИЛИ раз в минуту (heartbeat) —
+      # не спамим брокер, но и не «замерзаем».
+      - or:
+          - delta: 0.1
+          - heartbeat: 60s
+
+binary_sensor:
+  # Кнопка BOOT, уже распаянная на плате XIAO ESP32-C6 (GPIO9) — отдельного
+  # провода не нужно. Удержание 5 секунд стирает наш NVS-namespace ("wbcfg":
+  # WiFi/MQTT/OTA/веб-пароли) и перезагружает плату — она снова поднимет
+  # открытую точку доступа "${device_name}-setup", как будто только что
+  # распакована. Другие NVS-данные ESPHome (например, слот OTA) не трогает.
+  # На другой плате замените pin на любой свободный GPIO с кнопкой на GND.
+  - platform: gpio
+    id: bs_factory_reset_button
+    internal: true
+    pin:
+      number: GPIO9
+      mode: INPUT_PULLUP
+      inverted: true
+    filters:
+      - delayed_on: 5s
+    on_press:
+      then:
+        - lambda: |-
+            wbprov::factory_reset();
+        - delay: 200ms
+        - lambda: |-
+            esp_restart();
+
+  # haier binary_sensor (компрессор/разморозка/вентилятор) — только hOn.
+
+text_sensor:
+  # haier text_sensor (cleaning_status) — только hOn.
+  - platform: uptime
+    id: esp_uptime_text
+    name: "ESP uptime"
+    entity_category: diagnostic
+    update_interval: 5min
+    state_topic: /devices/${wb_device_diag}/controls/uptime
+    format:
+      separator: " "
+      days: "д"
+      hours: "ч"
+      minutes: "мин"
+      seconds: "с"
+      expand: true
+
+  - platform: wifi_info
+    ip_address:
+      name: "IP address"
+      state_topic: /devices/${wb_device_diag}/controls/ip_address
+
+    mac_address:
+      name: "MAC address"
+      state_topic: /devices/${wb_device_diag}/controls/mac_address
+
+# =============================================================================
+# Внутренняя кухня "Программы" (eco/normal/turbo).
+# Эти switch помечены internal: true — их не видно ни в веб-морде ESP,
+# ни в WB. Наружу торчит только текстовый селектор program.
+# =============================================================================
+switch:
+  - platform: template
+    id: sw_turbo
+    name: "Турбо (Turbo)"
+    icon: mdi:rocket-launch-outline
+    internal: true
+    lambda: |-
+      return id(haier_ac).preset.has_value() &&
+             *id(haier_ac).preset == climate::CLIMATE_PRESET_BOOST;
+    turn_on_action:
+      - climate.control:
+          id: haier_ac
+          preset: BOOST
+
+    turn_off_action:
+      - climate.control:
+          id: haier_ac
+          preset: NONE
+
+  - platform: template
+    id: sw_swing
+    name: "Качание вкл-выкл (Swing)"
+    icon: mdi:arrow-oscillating
+    lambda: |-
+      return id(haier_ac).swing_mode != CLIMATE_SWING_OFF;
+    turn_on_action:
+      - climate.control:
+          id: haier_ac
+          swing_mode: BOTH
+    turn_off_action:
+      - climate.control:
+          id: haier_ac
+          swing_mode: "OFF"
+
+  # Ночной режим ("Сон", в Алисе — eco). Логика:
+  #  - при включении применяет профиль (LOW + дисплей выкл — smartAir2-эмуляция)
+  #  - флаг переживает перезагрузки (NVS)
+  #  - при КАЖДОМ включении кондиционера (даже с ИК-пульта!) профиль
+  #    применяется заново — см. edge-детектор в climate: on_state
+  - platform: template
+    id: sw_night
+    name: "Ночной режим (Night)"
+    icon: mdi:weather-night
+    internal: true
+    lambda: |-
+      return id(night_mode_on);
+    turn_on_action:
+      - lambda: 'id(night_mode_on) = true;'
+      - script.execute: publish_wb_states
+
+      - if:
+          condition:
+            lambda: 'return id(haier_ac).mode != CLIMATE_MODE_OFF;'
+          then:
+            - script.execute: apply_night_start
+          else:
+            # Кондиционер выключен: предзаряжаем LOW, чтобы он попал
+            # в ПЕРВЫЙ пакет включения и раскрутка была минимальной
+            - climate.control:
+                id: haier_ac
+                fan_mode: "LOW"
+
+    turn_off_action:
+      - lambda: 'id(night_mode_on) = false;'
+
+      - if:
+          condition:
+            lambda: 'return id(haier_ac).mode != CLIMATE_MODE_OFF;'
+          then:
+            - climate.control:
+                id: haier_ac
+                preset: "NONE"
+
+      - switch.turn_on: sw_display
+      - script.execute: publish_wb_states
+
+  # Полный набор haier-переключателей, доступных на smartAir2:
+  # только display и health_mode (beeper/quiet_mode — hOn-only).
+  - platform: haier
+    haier_id: haier_ac
+
+    health_mode:
+      id: sw_health_mode
+      name: "Ионизация - здоровый режим (Health)"
+      icon: mdi:shield-sun-outline
+      entity_category: config
+      on_turn_on:
+        - script.execute: publish_wb_states
+      on_turn_off:
+        - script.execute: publish_wb_states
+
+    display:
+      id: sw_display
+      name: "Дисплей (Display)"
+      icon: mdi:led-on
+      entity_category: config
+      on_turn_on:
+        - script.execute: publish_wb_states
+      on_turn_off:
+        - script.execute: publish_wb_states
+
+# button: (self_cleaning/steri_cleaning) и select: (позиционные жалюзи)
+# в smartAir2-варианте отсутствуют — это hOn-only функции.

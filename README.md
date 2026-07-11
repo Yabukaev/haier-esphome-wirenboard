@@ -1,4 +1,4 @@
-# Haier (hOn) кондиционер → Wiren Board + Яндекс Алиса, без Home Assistant
+# Haier (hOn / smartAir2) кондиционер → Wiren Board + Яндекс Алиса, без Home Assistant
 
 Полная интеграция кондиционера Haier с контроллером **Wiren Board (6/7/8)**
 через ESP32 и [ESPHome](https://esphome.io) с компонентом
@@ -30,7 +30,7 @@
 | Компонент | Примечание |
 |---|---|
 | ESP32 | Конфиг заточен под Seeed **XIAO ESP32-C6** (есть управление RF-переключателем антенны). Подойдёт любая ESP32 — поменяйте `board:` и пины |
-| Кондиционер Haier | Протокол **hOn** (новые модели). Для SmartAir2 поменяйте `protocol:` |
+| Кондиционер Haier | Протокол **hOn** (новые модели) → [`haier-ac-wb.yaml`](esphome/haier-ac-wb.yaml). Протокол **smartAir2** (старые модели, приложение SmartAir2) → [`haier-ac-wb-smartair2.yaml`](esphome/haier-ac-wb-smartair2.yaml) |
 | Разъём UART | В внутреннем блоке, похож на USB-A, но это TTL UART: 5V/GND/TX/RX. Распиновка — в [доках paveldn](https://github.com/paveldn/haier-esphome) |
 | DS18B20 | Опциональный внешний датчик температуры (GPIO21 + подтяжка 4.7 кОм) |
 
@@ -38,7 +38,10 @@
 
 ## Быстрый старт
 
-1. Прошейте [`esphome/haier-ac-wb.yaml`](esphome/haier-ac-wb.yaml) как есть
+1. Выберите файл под протокол вашего кондиционера: приложение hOn →
+   [`esphome/haier-ac-wb.yaml`](esphome/haier-ac-wb.yaml), приложение
+   SmartAir2 → [`esphome/haier-ac-wb-smartair2.yaml`](esphome/haier-ac-wb-smartair2.yaml).
+   Прошейте его как есть
    (первый раз по USB): `esphome run esphome/haier-ac-wb.yaml`. Секреты
    (WiFi/MQTT/OTA-пароль/пароль веб-морды) вписывать в файл НЕ нужно — начиная
    с v6.1 они вводятся через открытую точку доступа при первом включении, см.
@@ -63,12 +66,13 @@
 ## Структура репозитория
 
 ```
-esphome/haier-ac-wb.yaml        — конфиг ESPHome (обильно комментированный)
-esphome/includes/wb_provision.h — провижининг: NVS-хранилище секретов + веб-форма
-wirenboard/PROVISIONING.md      — как пользоваться точкой доступа настройки и сбросом
-wirenboard/alice-device.json    — готовое описание устройства для wb-mqtt-alice
-wirenboard/ALICE_SETUP.md       — как выгрузить в Алису через REST (и грабли)
-claude-skill/SKILL.md           — спека для развёртывания ИИ-агентом
+esphome/haier-ac-wb.yaml           — конфиг ESPHome для протокола hOn (обильно комментированный)
+esphome/haier-ac-wb-smartair2.yaml — то же для протокола smartAir2 (старые модели; меньше функций)
+esphome/includes/wb_provision.h    — провижининг: NVS-хранилище секретов + веб-форма
+wirenboard/PROVISIONING.md         — как пользоваться точкой доступа настройки и сбросом
+wirenboard/alice-device.json       — готовое описание устройства для wb-mqtt-alice
+wirenboard/ALICE_SETUP.md          — как выгрузить в Алису через REST (и грабли)
+claude-skill/SKILL.md              — спека для развёртывания ИИ-агентом
 ```
 
 ## Известные особенности
@@ -86,7 +90,15 @@ claude-skill/SKILL.md           — спека для развёртывания
   «сама попробовать оба протокола и выбрать подходящий» — это требовало бы
   держать два обработчика на одном UART одновременно, что реально рискованно
   для физического кондиционера (конфликтующие команды). Если у вас другой
-  протокол — меняете `protocol:` и прошиваете заново.
+  протокол — прошиваете соответствующий файл (`haier-ac-wb.yaml` для hOn,
+  `haier-ac-wb-smartair2.yaml` для smartAir2).
+- **smartAir2 умеет заметно меньше hOn**: нет телеметрии блока (температуры
+  контуров, компрессор, разморозка), кодов ошибок, самоочистки/стерилизации,
+  пищалки, тихого режима и позиционных жалюзи; preset SLEEP заменён
+  эмуляцией «Сна» (вентилятор LOW + дисплей выкл). Карточки WB и
+  alice-device.json при этом одинаковые для обоих протоколов —
+  неподдерживаемые контролы просто останутся пустыми. Полный список
+  отличий — в шапке `haier-ac-wb-smartair2.yaml`.
 
 ## Другие бренды/протоколы (Midea, Mitsubishi Electric, Daikin...)
 
